@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""
+Telegram Broadcast Bot - массовая рассылка сообщений в Telegram
+Простой в использовании бот для рассылки сообщений
+"""
+
+import asyncio
+import logging
+import sqlite3
+import os
+from datetime import datetime
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import (
+    InlineKeyboardButton, 
+    InlineKeyboardMarkup,
+    FSInputFile
+)
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
+
+# Импорт конфигурации
+try:
+    from config import BOT_TOKEN, ADMIN_ID
+except ImportError:
+    # Если config.py не существует, используем переменные окружения
+    import os
+    BOT_TOKEN = os.getenv("AAFHpvf5kh5xtv5KigJpMjmvRCRmfqyAoyY", "")
+    ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+
+# ========== НАСТРОЙКА ЛОГГИРОВАНИЯ ==========
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# ========== ИНИЦИАЛИЗАЦИЯ ==========
+storage = MemoryStorage()
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher(storage=storage)
+
+# ========== СОСТОЯНИЯ ==========
+class UserStates(StatesGroup):
+    waiting_for_group_link = State()
+    waiting_for_user_ids = State()
+    waiting_for_broadcast_message = State()
+    waiting_for_group_selection = State()
+
+# ========== БАЗА ДАННЫХ ==========
+def init_db():
+    """Инициализация базы данных SQLite"""
+    conn = sqlite3.connect('broadcast_bot.db')
+    cursor = conn.cursor()
+    
+    # Таблица пользователей
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER UNIQUE,
+            username TEXT,
+            first_name TEXT,
+            last_name TEXT,
+            source TEXT,
+            added_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            is_active INTEGER DEFAULT 1
+        )
+    ''')
+    
+    # Таблица групп
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT UNIQUE,
+            title TEXT,
+            username TEXT,
+            member_count INTEGER DEFAULT 0,
+            added_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    # Таблица истории рассылок
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS broadcasts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            total_recipients INTEGER,
+            successful INTEGER,
+            failed INTEGER,
+            message_type TEXT,
+            sent_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+    logger.info("✅ База данных инициализирована")
+
+# ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
+def get_stats():
+    """Получение статистики"""
+    conn = sqlite3.connect('broadcast_bot.db')
+    cursor = conn.cursor()
+    
+    cursor.execute("SELECT COUNT(*) FROM users WHERE is_active = 1")
+    total_users = cursor.fetchone()[0]
+    
+    cursor.execute("SELECT COUNT(*) FROM groups")
+    total_groups = cursor.fetchone()[0]
+    
+    cursor.execute("SELECT COUNT(*) FROM broadcasts")
+    total_broadcasts = cursor.fetchone()[0]
+    
+    cursor.execute("SELECT SUM(successful) FROM broadcasts")
+    total_success = cursor.fetchone()[0] or 0
+    
+    conn.close()
+    
+    return {
+        'users': total_users,
+        'groups': total_groups,
+        'broadcasts': total_broadcasts,
+        'success': total_success
+    }
+
+async def save_users_to_db(user_ids, source="manual"):
+    """Сохранение пользователей в базу"""
+    if not user_ids:
+        return 0
+    
+    conn = sqlite3.connect('broadcast_bot.db')
+    cursor = conn.cursor()
+    
+    added = 0
+    for user_id in user_ids:
+        try:
+            cursor.execute('''
+                INSERT OR IGNORE INTO users (user_id, source, is_active)
+                VALUES (?, ?, 1)
+            ''', (user_id, source))
+            if cursor.rowcount > 0:
+                added += 1
+        except:
+            pass
+    
+    conn.commit()
+    conn.close()
+    return added
+
+# ========== КОМАНДЫ БОТА ==========
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    """Команда /start - главное меню"""
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("🚫 Доступ только для администратора!")
+        return
+    
+    stats = get_stats()
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Управление пользователями", callback_data="manage_users")],
+        [InlineKeyboardButton(text="📢 Создать рассылку", callback_data="create_broadcast")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="show_stats")],
+        [InlineKeyboardButton(text="❓ Помощь", callback_data="show_help")]
+    ])
+    
+    await message.answer(
+        f"👑 <b>Telegram Broadcast Bot</b>\n\n"
+        f"📊 <b>Статистика:</b>\n"
+        f"├ Пользователей: {stats['users']}\n"
+        f"├ Групп: {stats['groups']}\n"
+        f"├ Рассылок: {stats['broadcasts']}\n"
+        f"└ Отправок: {stats['success']}\n\n"
+        f"Выберите действие:",
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    """Команда /help"""
+    help_text = """
+<b>📚 КОМАНДЫ БОТА:</b>
+
+<b>Основные:</b>
+/start - Главное меню
+/help - Эта справка
+/stats - Статистика
+
+<b>Управление пользователями:</b>
+1. Нажмите "Управление пользователями"
+2. Выберите способ добавления
+3. Добавьте ID пользователей
+
+<b>Создание рассылки:</b>
+1. Нажмите "Создать рассылку"
+2. Выберите получателей
+3. Выберите тип сообщения
+4. Отправьте контент
+5. Подтвердите отправку
+
+<b>📝 Форматы ID:</b>
+• 123456789
+• 123456789, 987654321
+• Файл .txt с ID
+
+<b>⚠️ Важно:</b>
+• Бот работает только для вас
+• Соблюдайте правила Telegram
+• Не отправляйте спам
+"""
+    await message.answer(help_text, parse_mode="HTML")
+
+# ========== УПРАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯМИ ==========
+@dp.callback_query(F.data == "manage_users")
+async def manage_users(callback: types.CallbackQuery):
+    """Меню управления пользователями"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить ID вручную", callback_data="add_users_manual")],
+        [InlineKeyboardButton(text="📁 Импорт из файла", callback_data="import_from_file")],
+        [InlineKeyboardButton(text="👥 Показать всех", callback_data="list_all_users")],
+        [InlineKeyboardButton(text="🗑️ Очистить базу", callback_data="clear_users")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_main")]
+    ])
+    
+    await callback.message.edit_text(
+        "👥 <b>УПРАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯМИ</b>\n\n"
+        "Выберите действие:",
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "add_users_manual")
+async def add_users_manual(callback: types.CallbackQuery, state: FSMContext):
+    """Добавление пользователей вручную"""
+    await callback.message.answer(
+        "📝 <b>ДОБАВЛЕНИЕ ID ПОЛЬЗОВАТЕЛЕЙ</b>\n\n"
+        "Отправьте мне ID пользователей:\n"
+        "• Через запятую: <code>123456789, 987654321</code>\n"
+        "• Или по одному на строке\n\n"
+        "<i>ID должны быть числовыми!</i>",
+        parse_mode="HTML"
+    )
+    await state.set_state(UserStates.waiting_for_user_ids)
+    await callback.answer()
+
+@dp.message(UserStates.waiting_for_user_ids)
+async def process_user_ids(message: types.Message, state: FSMContext):
+    """Обработка ID пользователей"""
+    if not message.text:
+        await message.answer("❌ Пожалуйста, отправьте ID!")
+        return
+    
+    # Парсим ID
+    user_ids = []
+    text = message.text.replace(',', ' ').replace('\n', ' ')
+    
+    for part in text.split():
+        part = part.strip()
+        if part.isdigit() and len(part) >= 5:
+            user_ids.append(int(part))
+    
+    if not user_ids:
+        await message.answer("❌ Не найдено корректных ID!")
+        await state.clear()
+        return
+    
+    # Сохраняем в базу
+    added = await save_users_to_db(user_ids, "manual")
+    
+    stats = get_stats()
+    
+    await message.answer(
+        f"✅ <b>Добавлено {added} пользователей!</b>\n\n"
+        f"📊 Теперь в базе: {stats['users']} пользователей",
+        parse_mode="HTML"
+    )
+    
+    await state.clear()
+
+# ========== СОЗДАНИЕ РАССЫЛКИ ==========
+@dp.callback_query(F.data == "create_broadcast")
+async def create_broadcast(callback: types.CallbackQuery):
+    """Создание новой рассылки"""
+    stats = get_stats()
+    
+    if stats['users'] == 0:
+        await callback.message.edit_text(
+            "❌ <b>Нет пользователей для рассылки!</b>\n\n"
+            "Сначала добавьте пользователей через меню управления.",
+            parse_mode="HTML"
+        )
+        return
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👥 Всем пользователям", callback_data="broadcast_all")],
+        [InlineKeyboardButton(text="🎯 Тестовая отправка", callback_data="broadcast_test")],
+        [InlineKeyboardButton(text="🔢 Выбрать конкретных", callback_data="broadcast_custom")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_main")]
+    ])
+    
+    await callback.message.edit_text(
+        f"📢 <b>СОЗДАНИЕ РАССЫЛКИ</b>\n\n"
+        f"📊 В базе: <b>{stats['users']}</b> пользователей\n\n"
+        "Выберите получателей:",
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "broadcast_all")
+async def broadcast_all(callback: types.CallbackQuery, state: FSMContext):
+    """Рассылка всем пользователям"""
+    conn = sqlite3.connect('broadcast_bot.db')
+    cursor = conn.cursor()
+    cursor.execute("SELECT user_id FROM users WHERE is_active = 1")
+    user_ids = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    
+    if not user_ids:
+        await callback.answer("❌ Нет пользователей!")
+        return
+    
+    await state.update_data({
+        'recipients': user_ids,
+        'recipient_type': 'всем пользователям',
+        'recipient_count': len(user_ids)
+    })
+    
+    await ask_message_type(callback.message)
+    await callback.answer()
+
+@dp.callback_query(F.data == "broadcast_test")
+async def broadcast_test(callback: types.CallbackQuery, state: FSMContext):
+    """Тестовая рассылка"""
+    await state.update_data({
+        'recipients': [ADMIN_ID],
+        'recipient_type': 'тестовая (только вам)',
+        'recipient_count': 1
+    })
+    
+    await ask_message_type(callback.message)
+    await callback.answer()
+
+async def ask_message_type(message: types.Message):
+    """Запрос типа сообщения"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 Текст", callback_data="msg_text")],
+        [InlineKeyboardButton(text="🖼️ Фото", callback_data="msg_photo")],
+        [InlineKeyboardButton(text="🎥 Видео", callback_data="msg_video")],
+        [InlineKeyboardButton(text="📎 Документ", callback_data="msg_document")],
+        [InlineKeyboardButton(text="🎤 Голосовое", callback_data="msg_voice")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="create_broadcast")]
+    ])
+    
+    await message.answer(
+        "📨 <b>ВЫБЕРИТЕ ТИП СООБЩЕНИЯ</b>\n\n"
+        "Что будем отправлять?",
+        reply_markup=keyboard,
+        parse_mode="HTML"
+    )
+
+@dp.callback_query(F.data.startswith("msg_"))
+async def select_message_type(callback: types.CallbackQuery, state: FSMContext):
+    """Выбор типа сообщения"""
+    msg_type = callback.data.replace("msg_", "")
+    await state.update_data(message_type=msg_type)
+    
+    if msg_type == "text":
+        await callback.message.answer(
+            "📝 <b>ВВЕДИТЕ ТЕКСТ ДЛЯ РАССЫЛКИ:</b>\n\n"
+            "Можно использовать HTML разметку:\n"
+            "• <b>жирный</b>\n"
+            "• <i>курсив</i>\n"
+            "• <code>код</code>\n"
+            "• <a href='https://example.com'>ссылка</a>",
+            parse_mode="HTML"
+        )
+    else:
+        type_names = {
+            "photo": "фото",
+            "video": "видео",
+            "document": "документ",
+            "voice": "голосовое сообщение"
+        }
+        await callback.message.answer(
+            f"📎 <b>ОТПРАВЬТЕ {type_names[msg_type].upper()}</b>\n\n"
+            f"Пришлите {type_names[msg_type]} для рассылки.",
+            parse_mode="HTML"
+        )
+    
+    await state.set_state(UserStates.waiting_for_broadcast_message)
+    await callback.answer()
+
+@dp.message(UserStates.waiting_for_broadcast_message)
+async def process_broadcast_message(message: types.Message, state: FSMContext):
+    """Обработка сообщения для рассылки"""
+    data = await state.get_data()
+    msg_type = data.get('message_type')
+    
+    # Получаем контент
+    content = {}
+    
+    if msg_type == "text" and message.text:
+        content = {'text': message.text}
+    elif msg_type == "photo" and message.photo:
+        content = {
+            'file_id': message.photo[-1].file_id,
+            'caption': message.caption or ""
+        }
+    elif msg_type == "video" and message.video:
+        content = {
+            'file_id': message.video.file_id,
+            'caption': message.caption or ""
+        }
+    elif msg_type == "document" and message.document:
+        content = {
+            'file_id': message.document.file_id,
+            'caption': message.caption or ""
+        }
+    elif msg_type == "voice" and message.voice:
+        content = {
+            'file_id': message.voice.file_id,
+            'caption': message.caption or ""
+        }
+    else:
+        await message.answer("❌ Неверный тип сообщения!")
+        await state.clear()
+        return
+    
+    # Сохраняем контент
+    await state.update_data(content=content)
+    
+    # Показываем предпросмотр
+    recipient_count = data.get('recipient_count', 0)
+    recipient_type = data.get('recipient_type', '')
+    
+    preview_text = f"""
+📋 <b>ПРЕДПРОСМОТР РАССЫЛКИ</b>
+
+👥 <b>Получатели:</b> {recipient_type}
+📊 <b>Количество:</b> {recipient_count} человек
+
+📨 <b>Тип сообщения:</b> {msg_type}
+"""
+    
+    if msg_type == "text":
+        text_preview = content.get('text', '')[:200]
+        if len(content.get('text', '')) > 200:
+            text_preview += "..."
+        preview_text += f"\n📝 <b>Текст:</b>\n{text_preview}"
+    else:
+        preview_text += f"\n📎 <b>Файл:</b> {msg_type}"
+        if content.get('caption'):
+            caption_preview = content['caption'][:100]
+            if len(content['caption']) > 100:
+                caption_preview += "..."
+            preview_text += f"\n📝 <b>Подпись:</b> {caption_preview}"
+    
+    preview_text += "\n\n⚠️ <b>Начать рассылку?</b>"
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ ДА, НАЧАТЬ", callback_data="start_broadcast")],
+        [InlineKeyboardButton(text="✏️ ИЗМЕНИТЬ", callback_data="create_broadcast")],
+        [InlineKeyboardButton(text="❌ ОТМЕНИТЬ", callback_data="back_to_main")]
+    ])
+    
+    await message.answer(preview_text, reply_markup=keyboard, parse_mode="HTML")
+    await state.set_state(None)
+
+@dp.callback_query(F.data == "start_broadcast")
+async def start_broadcast(callback: types.CallbackQuery, state: FSMContext):
+    """Запуск рассылки"""
+    data = await state.get_data()
+    
+    recipients = data.get('recipients', [])
+    msg_type = data.get('message_type')
+    content = data.get('content', {})
+    
+    if not recipients:
+        await callback.answer("❌ Нет получателей!")
+        return
+    
+    # Начинаем рассылку
+    await callback.message.edit_text(
+        f"🚀 <b>НАЧИНАЮ РАССЫЛКУ...</b>\n\n"
+        f"📊 Отправка {len(recipients)} сообщений\n"
+        f"⏳ Это может занять время...",
+        parse_mode="HTML"
+    )
+    
+    success = 0
+    failed = 0
+    
+    # Отправляем сообщения
+    for i, user_id in enumerate(recipients):
+        try:
+            if msg_type == "text":
+                await bot.send_message(
+                    chat_id=user_id,
+                    text=content.get('text', ''),
+                    parse_mode="HTML"
+                )
+            elif msg_type == "photo":
+                await bot.send_photo(
+                    chat_id=user_id,
+                    photo=content.get('file_id'),
+                    caption=content.get('caption', ''),
+                    parse_mode="HTML"
+                )
+            elif msg_type == "video":
+                await bot.send_video(
+                    chat_id=user_id,
+                    video=content.get('file_id'),
+                    caption=content.get('caption', ''),
+                    parse_mode="HTML"
+                )
+            elif msg_type == "document":
+                await bot.send_document(
+                    chat_id=user_id,
+                    document=content.get('file_id'),
+                    caption=content.get('caption', ''),
+                    parse_mode="HTML"
+                )
+            elif msg_type == "voice":
+                await bot.send_voice(
+                    chat_id=user_id,
+                    voice=content.get('file_id'),
+                    caption=content.get('caption', ''),
+                    parse_mode="HTML"
+                )
+            
+            success += 1
+            
+            # Обновляем прогресс
+            if (i + 1) % 10 == 0:
+                percent = (i + 1) * 100 // len(recipients)
+                await callback.message.edit_text(
+                    f"📤 <b>РАССЫЛКА В ПРОЦЕССЕ...</b>\n\n"
+                    f"📊 Прогресс: {percent}%\n"
+                    f"✅ Успешно: {success}\n"
+                    f"❌ Ошибок: {failed}",
+                    parse_mode="HTML"
+                )
+            
+            # Задержка
+            await asyncio.sleep(0.05)
+            
+        except Exception as e:
+            failed += 1
+            logger.error(f"Ошибка отправки {user_id}: {e}")
+    
+    # Сохраняем результаты
+    conn = sqlite3.connect('broadcast_bot.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO broadcasts (total_recipients, successful, failed, message_type)
+        VALUES (?, ?, ?, ?)
+    ''', (len(recipients), success, failed, msg_type))
+    conn.commit()
+    conn.close()
+    
+    # Отчет
+    success_rate = (success / len(recipients) * 100) if recipients else 0
+    
+    report_text = f"""
+✅ <b>РАССЫЛКА ЗАВЕРШЕНА!</b>
+
+📊 <b>РЕЗУЛЬТАТЫ:</b>
+├ Всего получателей: {len(recipients)}
+├ Успешно отправлено: {success}
+├ Не удалось отправить: {failed}
+└ Успешность: {success_rate:.1f}%
+"""
+    
+    await callback.message.edit_text(report_text, parse_mode="HTML")
+    
+    # Уведомление
+    if success > 0:
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=f"📨 Рассылка завершена!\n✅ {success}/{len(recipients)} успешно"
+        )
+    
+    await state.clear()
+    await callback.answer()
+
+# ========== СТАТИСТИКА ==========
+@dp.callback_query(F.data == "show_stats")
+async def show_stats(callback: types.CallbackQuery):
+    """Показать статистику"""
+    stats = get_stats()
+    
+    text = f"""
+📊 <b>СТАТИСТИКА БОТА</b>
+
+👥 <b>Пользователи:</b>
+├ В базе: {stats['users']}
+├ Активных: {stats['users']}
+└ Групп: {stats['groups']}
+
+📨 <b>Рассылки:</b>
+├ Всего: {stats['broadcasts']}
+├ Успешных отправок: {stats['success']}
+└ Средняя успешность: { (stats['success']/(stats['broadcasts']*100)) if stats['broadcasts'] > 0 else 0:.1f}%
+
+⚙️ <b>Система:</b>
+├ Бот: 🟢 Активен
+├ База данных: 🟢 Работает
+└ Администратор: {ADMIN_ID}
+"""
+    
+    await callback.message.edit_text(text, parse_mode="HTML")
+    await callback.answer()
+
+# ========== ОБРАБОТЧИКИ КНОПОК ==========
+@dp.callback_query(F.data == "back_to_main")
+async def back_to_main(callback: types.CallbackQuery):
+    """Вернуться в главное меню"""
+    await cmd_start(callback.message)
+    await callback.answer()
+
+@dp.callback_query(F.data == "show_help")
+async def show_help(callback: types.CallbackQuery):
+    """Показать справку"""
+    await cmd_help(callback.message)
+    await callback.answer()
+
+# ========== ЗАПУСК БОТА ==========
+async def main():
+    """Основная функция запуска"""
+    # Проверка токена
+    if not BOT_TOKEN:
+        print("❌ ОШИБКА: Не указан BOT_TOKEN!")
+        print("Создайте файл config.py или установите переменную окружения")
+        print("Подробнее в README.md")
+        return
+    
+    if not ADMIN_ID:
+        print("❌ ОШИБКА: Не указан ADMIN_ID!")
+        print("Укажите ваш Telegram ID в config.py")
+        return
+    
+    print("=" * 50)
+    print("🤖 TELEGRAM BROADCAST BOT")
+    print("=" * 50)
+    
+    # Инициализация базы
+    init_db()
+    
+    print(f"✅ Бот запущен")
+    print(f"👑 Администратор: {ADMIN_ID}")
+    print(f"📊 Пользователей в базе: {get_stats()['users']}")
+    print("=" * 50)
+    print("🚀 Отправьте /start боту для начала работы")
+    print("=" * 50)
+    
+    # Запуск
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n👋 Бот остановлен")
